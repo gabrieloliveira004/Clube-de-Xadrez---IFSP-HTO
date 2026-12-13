@@ -1,0 +1,290 @@
+"""
+Sistema Base de Registro de Partidas de Xadrez com ESP32-CAM (Versão MVP - AEX4)
+Projeto de Extensão - Engenharia de Controle e Automação (IFSP Câmpus Hortolândia)
+
+Nota: Esta é a versão base de demonstração (MVP) disponibilizada para fins didáticos e
+de extensão. Módulos avançados de filtragem de oclusão 3D, controle adaptativo de
+exposição/ganho e diferenciacao de lances complexos encontram-se em desenvolvimento
+para Trabalho de Conclusão de Curso (TCC).
+"""
+
+import cv2
+import chess
+import chess.pgn
+import numpy as np
+import urllib.request
+from datetime import datetime
+
+# ================= CONFIGURAÇÕES INICIAIS =================
+# ip_esp32 = "xxx.xxx.x.xxx"  # Atualize conforme o IP atribuído ao módulo na rede local
+# stream_url = f"http://{ip_esp32}:81/stream"
+
+EVENTO = "Projeto de Extensao - Registro Automatico (MVP)"
+LOCAL = "IFSP Hortolandia"
+JOGADOR_BRANCAS = "Brancas"
+JOGADOR_PRETAS = "Pretas"
+
+# ================= INICIALIZAÇÃO DO TABULEIRO E PGN =================
+board = chess.Board()
+game = chess.pgn.Game()
+game.headers["Event"] = EVENTO
+game.headers["Site"] = LOCAL
+game.headers["Date"] = datetime.now().strftime("%Y.%m.%d")
+game.headers["White"] = JOGADOR_BRANCAS
+game.headers["Black"] = JOGADOR_PRETAS
+node = game
+
+pts_tabuleiro = []
+img_referencia = None
+status_msg = "Clique nos 4 cantos do tabuleiro"
+cliques_manuais = []
+
+# Mapeamento padrão das coordenadas do tabuleiro (ajustar conforme orientação da câmera)
+COLUNAS = ['h', 'g', 'f', 'e', 'd', 'c', 'b', 'a']
+LINHAS = ['1', '2', '3', '4', '5', '6', '7', '8']
+
+
+def ordenar_pontos(pts):
+    pts = np.array(pts, dtype="float32")
+    soma = pts.sum(axis=1)
+    diff = np.diff(pts, axis=1)
+    return np.array([
+        pts[np.argmin(soma)],   # Superior Esquerdo
+        pts[np.argmin(diff)],   # Superior Direito
+        pts[np.argmax(soma)],   # Inferior Direito
+        pts[np.argmax(diff)]    # Inferior Esquerdo
+    ], dtype="float32")
+
+
+def obter_nome_casa(linha_idx, coluna_idx):
+    return f"{COLUNAS[coluna_idx]}{LINHAS[linha_idx]}"
+
+
+def casa_para_coords_grid(square):
+    nome_casa = chess.square_name(square)
+    col = COLUNAS.index(nome_casa[0])
+    lin = LINHAS.index(nome_casa[1])
+    return lin, col
+
+
+def aplicar_lance_na_sumula(move, tabuleiro_cinza_atual, origem="Auto"):
+    global node, img_referencia, status_msg
+
+    if move.promotion and move.promotion != chess.QUEEN:
+        prom_q = chess.Move(move.from_square, move.to_square, promotion=chess.QUEEN)
+        if prom_q in board.legal_moves:
+            move = prom_q
+
+    san = board.san(move)
+    board.push(move)
+    node = node.add_variation(move)
+
+    if tabuleiro_cinza_atual is not None:
+        img_referencia = tabuleiro_cinza_atual.copy()
+
+    status_msg = f"Registrado ({origem}): {san}"
+    print(f"[SÚMULA] Lance {board.fullmove_number}: {san} ({origem})")
+
+
+def registrar_lance_manual(move_uci, tabuleiro_cinza_atual):
+    global status_msg
+    try:
+        move = chess.Move.from_uci(move_uci)
+        if move not in board.legal_moves:
+            move_prom = chess.Move.from_uci(move_uci + "q")
+            if move_prom in board.legal_moves:
+                move = move_prom
+            else:
+                status_msg = f"Lance invalido: {move_uci}"
+                return False
+        aplicar_lance_na_sumula(move, tabuleiro_cinza_atual, "Manual")
+        return True
+    except Exception:
+        return False
+
+
+def selecionar_cantos(event, x, y, flags, param):
+    if event == cv2.EVENT_LBUTTONDOWN and len(pts_tabuleiro) < 4:
+        pts_tabuleiro.append((x, y))
+        print(f"Canto {len(pts_tabuleiro)}/4 selecionado.")
+
+
+def clique_tabuleiro_plano(event, x, y, flags, param):
+    global cliques_manuais
+    if event == cv2.EVENT_LBUTTONDOWN and len(pts_tabuleiro) == 4:
+        tam_casa = 400 // 8
+        col = x // tam_casa
+        lin = y // tam_casa
+        if 0 <= col < 8 and 0 <= lin < 8:
+            casa = obter_nome_casa(lin, col)
+            cliques_manuais.append(casa)
+            if len(cliques_manuais) == 2:
+                uci = f"{cliques_manuais[0]}{cliques_manuais[1]}"
+                registrar_lance_manual(uci, param)
+                cliques_manuais.clear()
+
+
+def desenhar_hud_sumula(board_atual, msg_status):
+    painel = np.zeros((400, 340, 3), dtype=np.uint8)
+    painel[:] = (30, 30, 30)
+
+    turno = "BRANCAS" if board_atual.turn == chess.WHITE else "PRETAS"
+    cor_turno = (255, 255, 255) if board_atual.turn == chess.WHITE else (180, 180, 180)
+
+    cv2.putText(painel, "SUMULA DIGITAL PGN (MVP)", (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 220, 120), 2)
+    cv2.putText(painel, f"Vez: {turno}", (15, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.55, cor_turno, 1)
+    cv2.putText(painel, f"Status: {msg_status[:34]}", (15, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (100, 200, 255), 1)
+    cv2.line(painel, (15, 98), (325, 98), (80, 80, 80), 1)
+
+    temp_board = chess.Board()
+    lances_formatados = []
+    par = ""
+    for move in board_atual.move_stack:
+        san = temp_board.san(move)
+        if temp_board.turn == chess.WHITE:
+            par = f"{temp_board.fullmove_number}. {san}"
+        else:
+            par += f"  {san}"
+            lances_formatados.append(par)
+            par = ""
+        temp_board.push(move)
+    if par:
+        lances_formatados.append(par)
+
+    y_pos = 125
+    for linha_lance in lances_formatados[-10:]:
+        cv2.putText(painel, linha_lance, (20, y_pos), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (230, 230, 230), 1)
+        y_pos += 23
+
+    cv2.line(painel, (15, 355), (325, 355), (80, 80, 80), 1)
+    cv2.putText(painel, "[D] Detectar  [C] Calibrar  [S] Salvar", (15, 380), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (160, 160, 160), 1)
+    return painel
+
+
+def detectar_lance_simples(img_ref, img_atual, board_atual):
+    """
+    Compara a diferença média de intensidade entre o estado de referência e o atual
+    nas casas de origem e destino dos lances legais disponíveis.
+    """
+    diferenca = cv2.absdiff(img_ref, img_atual)
+    tam_casa = 400 // 8
+    margem = 8
+
+    variacao_casas = {}
+    for l in range(8):
+        for c in range(8):
+            y1, y2 = l * tam_casa + margem, (l + 1) * tam_casa - margem
+            x1, x2 = c * tam_casa + margem, (c + 1) * tam_casa - margem
+            variacao_casas[(l, c)] = float(np.mean(diferenca[y1:y2, x1:x2]))
+
+    melhor_lance = None
+    maior_variacao = 0.0
+
+    for move in board_atual.legal_moves:
+        l_orig, c_orig = casa_para_coords_grid(move.from_square)
+        l_dest, c_dest = casa_para_coords_grid(move.to_square)
+        pontuacao = variacao_casas[(l_orig, c_orig)] + variacao_casas[(l_dest, c_dest)]
+
+        if pontuacao > maior_variacao:
+            maior_variacao = pontuacao
+            melhor_lance = move
+
+    if melhor_lance is not None and maior_variacao > 25.0:
+        return melhor_lance
+    return None
+
+
+# ================= LOOP PRINCIPAL =================
+cv2.namedWindow("ESP32-CAM - Mapeamento")
+cv2.setMouseCallback("ESP32-CAM - Mapeamento", selecionar_cantos)
+
+cap = cv2.VideoCapture(stream_url)
+cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+if not cap.isOpened():
+    print("Erro ao conectar no stream do ESP32-CAM. Verifique o IP configurado.")
+    exit()
+
+tabuleiro_cinza = None
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        cap.release()
+        cv2.waitKey(1000)
+        cap = cv2.VideoCapture(stream_url)
+        continue
+
+    frame_exibicao = frame.copy()
+    for pt in pts_tabuleiro:
+        cv2.circle(frame_exibicao, pt, 5, (0, 0, 255), -1)
+
+    if len(pts_tabuleiro) == 4:
+        pts1 = ordenar_pontos(pts_tabuleiro)
+        pts2 = np.float32([[0, 0], [400, 0], [400, 400], [0, 400]])
+        M = cv2.getPerspectiveTransform(pts1, pts2)
+        tabuleiro_plano = cv2.warpPerspective(frame, M, (400, 400))
+
+        tabuleiro_cinza = cv2.cvtColor(tabuleiro_plano, cv2.COLOR_BGR2GRAY)
+        tabuleiro_cinza = cv2.GaussianBlur(tabuleiro_cinza, (5, 5), 0)
+
+        if img_referencia is None:
+            img_referencia = tabuleiro_cinza.copy()
+            status_msg = "Pronto! Clique ou pressione [D]"
+
+        # Desenha grade 8x8 de referência
+        tam_casa = 400 // 8
+        for i in range(1, 8):
+            cv2.line(tabuleiro_plano, (i * tam_casa, 0), (i * tam_casa, 400), (0, 255, 0), 1)
+            cv2.line(tabuleiro_plano, (0, i * tam_casa), (400, i * tam_casa), (0, 255, 0), 1)
+
+        hud = desenhar_hud_sumula(board, status_msg)
+        tela_combinada = np.hstack((tabuleiro_plano, hud))
+        cv2.imshow("Sumula Automatica PGN", tela_combinada)
+        cv2.setMouseCallback("Sumula Automatica PGN", clique_tabuleiro_plano, tabuleiro_cinza)
+
+    cv2.imshow("ESP32-CAM - Mapeamento", frame_exibicao)
+
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord('q'):
+        break
+    elif key == ord('d'):
+        # Disparo sob demanda após o jogador concluir o lance
+        if img_referencia is not None and tabuleiro_cinza is not None:
+            lance = detectar_lance_simples(img_referencia, tabuleiro_cinza, board)
+            if lance:
+                aplicar_lance_na_sumula(lance, tabuleiro_cinza, "Visao")
+            else:
+                status_msg = "Nenhuma alteracao clara detectada"
+    elif key == ord('z'):
+        if len(board.move_stack) > 0:
+            board.pop()
+            if node.parent:
+                node = node.parent
+                node.variations.clear()
+            if tabuleiro_cinza is not None:
+                img_referencia = tabuleiro_cinza.copy()
+            status_msg = "Ultimo lance desfeito"
+    elif key == ord('c'):
+        if tabuleiro_cinza is not None:
+            img_referencia = tabuleiro_cinza.copy()
+            status_msg = "Imagem de referencia atualizada"
+    elif key == ord('r'):
+        pts_tabuleiro.clear()
+        img_referencia = None
+        status_msg = "Clique nos 4 cantos"
+        try:
+            cv2.destroyWindow("Sumula Automatica PGN")
+        except Exception:
+            pass
+    elif key == ord('s'):
+        nome_arquivo = f"sumula_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pgn"
+        game.headers["Result"] = board.result() if board.is_game_over() else "*"
+        with open(nome_arquivo, "w", encoding="utf-8") as pgn_file:
+            exporter = chess.pgn.FileExporter(pgn_file)
+            game.accept(exporter)
+        print(f"[SUCESSO] Súmula exportada para '{nome_arquivo}'")
+        status_msg = f"Salvo: {nome_arquivo}"
+
+cap.release()
+cv2.destroyAllWindows()
